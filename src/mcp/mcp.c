@@ -1827,6 +1827,16 @@ static char *get_project_arg(const char *args_json) {
     return resolve_project_tail(normalize_project_arg(named_project_arg(args_json)));
 }
 
+/* 2.0 is an integer in JSON Schema, and some clients write integers so. */
+static bool mcp_real_as_int(const yyjson_val *val, int *out) {
+    double real = yyjson_is_real(val) ? yyjson_get_real(val) : 0.5;
+    if (!(real >= INT_MIN && real <= INT_MAX) || (double)(int)real != real) {
+        return false;
+    }
+    *out = (int)real;
+    return true;
+}
+
 int cbm_mcp_get_int_arg(const char *args_json, const char *key, int default_val) {
     yyjson_doc *doc = yyjson_read(args_json, strlen(args_json), 0);
     if (!doc) {
@@ -1848,6 +1858,8 @@ int cbm_mcp_get_int_arg(const char *args_json, const char *key, int default_val)
         if (parsed <= (uint64_t)INT_MAX) {
             result = (int)parsed;
         }
+    } else {
+        (void)mcp_real_as_int(val, &result);
     }
     yyjson_doc_free(doc);
     return result;
@@ -10327,7 +10339,8 @@ static char *handle_get_architecture(cbm_mcp_server_t *srv, const char *args) {
                 yyjson_obj_get(yyjson_doc_get_root(args_doc), "include_behavior_evidence");
             if (evidence && !yyjson_is_bool(evidence)) {
                 yyjson_doc_free(args_doc);
-                result = cbm_mcp_text_result("include_behavior_evidence must be a boolean.", true);
+                result =
+                    cbm_mcp_text_result("include_behavior_evidence must be true or false.", true);
                 goto release_arguments;
             }
             include_behavior_evidence = yyjson_get_bool(evidence);
@@ -18755,6 +18768,30 @@ static bool file_outline_request_cancelled(void *context) {
     return mcp_request_cancelled((const cbm_mcp_server_t *)context);
 }
 
+/* Whether the index holds this file at all: an empty outline of a file it holds
+ * means "no declarations here", of any other path it means "wrong path". A
+ * failed read counts as held, so it is never reported as a missing file. */
+static bool file_outline_path_indexed(cbm_store_t *store, const char *project,
+                                      const char *file_path) {
+    cbm_file_hash_t hash = {0};
+    int rc = cbm_store_get_file_hash(store, project, file_path, &hash);
+    cbm_store_clear_file_hash(&hash);
+    if (rc != CBM_STORE_NOT_FOUND) {
+        return true;
+    }
+    /* Not every index records hashes, but the nodes of a file name it too. So
+     * does a Folder node with its own path, and a folder is not a file. */
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    bool held =
+        cbm_store_find_nodes_by_file(store, project, file_path, &nodes, &count) != CBM_STORE_OK;
+    for (int i = 0; i < count && !held; i++) {
+        held = !nodes[i].label || strcmp(nodes[i].label, "Folder") != 0;
+    }
+    cbm_store_free_nodes(nodes, count);
+    return held;
+}
+
 static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
     const char *args_text = args ? args : "{}";
     yyjson_doc *args_doc = yyjson_read(args_text, strlen(args_text), 0);
@@ -18891,6 +18928,16 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
                                        true);
         }
         return cbm_mcp_text_result("get_file_outline query failed", true);
+    }
+    if (total == 0 && !file_outline_path_indexed(store, project, normalized_path)) {
+        cbm_store_free_file_outline(rows, row_count);
+        safe_free(project);
+        yyjson_doc_free(args_doc);
+        return cbm_mcp_text_result(
+            "file not in the index: file_path must be the exact repository-relative path. Use "
+            "search_graph(file_pattern=\"...\") to find it, or check_index_coverage to see why an "
+            "existing file is missing.",
+            true);
     }
 
     char *payload = NULL;
@@ -26330,6 +26377,88 @@ static const char *mcp_canonical_tool_name(const char *tool_name) {
     return tool_name && strcmp(tool_name, "trace_call_path") == 0 ? "trace_path" : tool_name;
 }
 
+/* Older spellings that handlers accept and the schemas no longer list. */
+static bool mcp_legacy_enum_value(const char *tool_name, const char *name, yyjson_val *value) {
+    return (strcmp(tool_name, "detect_changes") == 0 && strcmp(name, "scope") == 0 &&
+            yyjson_equals_str(value, "symbols")) ||
+           (strcmp(tool_name, "manage_adr") == 0 && strcmp(name, "mode") == 0 &&
+            yyjson_equals_str(value, "store"));
+}
+
+/* Whether a scalar argument has the type and is one of the values its schema
+ * property declares; if not, `message` says so. null, and "" for an enum, mean
+ * "not given". Left to the handler: a name the schema does not declare, and
+ * arrays and objects, whose elements only it can judge. */
+static bool mcp_argument_fits(const char *tool_name, const char *name, yyjson_val *value,
+                              yyjson_val *declared, cbm_sb_t *message) {
+    const char *type = yyjson_get_str(yyjson_obj_get(declared, "type"));
+    if (!type || yyjson_is_null(value)) {
+        return true;
+    }
+    int as_int = 0;
+    const char *expected = NULL;
+    if (strcmp(type, "string") == 0 && !yyjson_is_str(value)) {
+        expected = " must be a string";
+    } else if (strcmp(type, "boolean") == 0 && !yyjson_is_bool(value)) {
+        expected = " must be true or false";
+    } else if (strcmp(type, "integer") == 0 && !yyjson_is_int(value) &&
+               !mcp_real_as_int(value, &as_int)) {
+        expected = " must be an integer";
+    }
+    if (expected) {
+        cbm_sb_append(message, name);
+        cbm_sb_append(message, expected);
+        return false;
+    }
+    yyjson_val *allowed = yyjson_obj_get(declared, "enum");
+    size_t index = 0;
+    size_t max = 0;
+    yyjson_val *option;
+    yyjson_arr_foreach(allowed, index, max, option) {
+        if (yyjson_equals(option, value)) {
+            return true;
+        }
+    }
+    if (!allowed || yyjson_equals_str(value, "") || mcp_legacy_enum_value(tool_name, name, value)) {
+        return true;
+    }
+    cbm_sb_append(message, "invalid ");
+    cbm_sb_append(message, name);
+    yyjson_arr_foreach(allowed, index, max, option) {
+        cbm_sb_append(message, index == 0 ? ": use one of " : ", ");
+        cbm_sb_append(message, yyjson_get_str(option));
+    }
+    return false;
+}
+
+/* Error result for the first argument that does not fit the input schema of its
+ * tool, NULL when all do. Handlers read a mismatch as "not given" and answer
+ * with the default, so it has to be caught before them. */
+static char *mcp_reject_mismatched_argument(const char *tool_name, const char *args_json) {
+    const char *schema_json = cbm_mcp_tool_input_schema(mcp_canonical_tool_name(tool_name));
+    yyjson_doc *schema = schema_json ? yyjson_read(schema_json, strlen(schema_json), 0) : NULL;
+    yyjson_doc *args = args_json ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+    yyjson_val *properties = yyjson_obj_get(yyjson_doc_get_root(schema), "properties");
+    cbm_sb_t message;
+    cbm_sb_init(&message);
+    bool fits = true;
+    size_t index = 0;
+    size_t max = 0;
+    yyjson_val *key;
+    yyjson_val *value;
+    yyjson_obj_foreach(yyjson_doc_get_root(args), index, max, key, value) {
+        const char *name = yyjson_get_str(key);
+        fits = fits && mcp_argument_fits(tool_name, name, value, yyjson_obj_get(properties, name),
+                                         &message);
+    }
+    yyjson_doc_free(args);
+    yyjson_doc_free(schema);
+    char *text = cbm_sb_finish(&message);
+    char *result = fits ? NULL : cbm_mcp_text_result(text ? text : "out of memory", true);
+    safe_free(text);
+    return result;
+}
+
 static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const char *args_json) {
     if (!tool_name) {
         return cbm_mcp_text_result("missing tool name", true);
@@ -26339,6 +26468,10 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
         snprintf(message, sizeof(message), "tool '%s' is not available in the %s tool profile",
                  tool_name, mcp_tool_profile_name(srv->tool_profile));
         return cbm_mcp_text_result(message, true);
+    }
+    char *mismatch = mcp_reject_mismatched_argument(tool_name, args_json);
+    if (mismatch) {
+        return mismatch;
     }
 
     if (strcmp(tool_name, "list_projects") == 0) {

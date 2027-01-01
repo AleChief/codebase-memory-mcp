@@ -8474,7 +8474,7 @@ TEST(daemon_application_async_and_status_validation_errors) {
     ASSERT_TRUE(app_async_contains(both, "\"isError\":true"));
     ASSERT_TRUE(app_async_contains(both, "exclusive"));
     ASSERT_TRUE(app_async_contains(not_bool, "\"isError\":true"));
-    ASSERT_TRUE(app_async_contains(not_bool, "must be booleans"));
+    ASSERT_TRUE(app_async_contains(not_bool, "async must be true or false"));
     ASSERT_TRUE(app_async_contains(cross, "\"isError\":true"));
     ASSERT_TRUE(app_async_contains(cross, "cross-repo-intelligence"));
     ASSERT_TRUE(app_async_contains(unknown, "\"isError\":true"));
