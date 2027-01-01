@@ -2195,6 +2195,13 @@ TEST(mcp_get_int_arg) {
     ASSERT_EQ(val, -2147483648);
     val = cbm_mcp_get_int_arg("{\"limit\":-7}", "limit", 0);
     ASSERT_EQ(val, -7);
+    /* 2.0 is an integer in JSON Schema; 2.5 and out-of-range reals are not. */
+    val = cbm_mcp_get_int_arg("{\"limit\":2.0}", "limit", 31);
+    ASSERT_EQ(val, 2);
+    val = cbm_mcp_get_int_arg("{\"limit\":2.5}", "limit", 37);
+    ASSERT_EQ(val, 37);
+    val = cbm_mcp_get_int_arg("{\"limit\":1e300}", "limit", 41);
+    ASSERT_EQ(val, 41);
     PASS();
 }
 
@@ -14308,6 +14315,89 @@ TEST(tool_trace_call_path_resolves_cpp_scoped_name) {
     PASS();
 }
 
+/* An argument of the wrong type, or outside its enum, used to read as "not
+ * given", so the answer came from the default without a word. */
+TEST(tool_arguments_that_do_not_fit_the_schema_are_rejected) {
+    cbm_mcp_server_t *srv = setup_mcp_with_data();
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, "args-project", "/tmp/args-project"), CBM_STORE_OK);
+    cbm_mcp_server_set_project(srv, "args-project");
+    static const char *const names[] = {"alpha", "beta", "gamma"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char qn[CBM_SZ_128];
+        snprintf(qn, sizeof(qn), "args-project.src.main.%s", names[i]);
+        cbm_node_t node = {.project = "args-project",
+                           .label = "Function",
+                           .name = names[i],
+                           .qualified_name = qn,
+                           .file_path = "src/main.c",
+                           .start_line = (int)i + 1,
+                           .end_line = (int)i + 1};
+        ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+    }
+
+    static const struct {
+        const char *tool, *args, *message;
+    } rejected[] = {
+        {"search_graph", "{\"project\":\"args-project\",\"limit\":\"2\"}",
+         "limit must be an integer"},
+        {"search_graph", "{\"project\":\"args-project\",\"limit\":2.5}",
+         "limit must be an integer"},
+        {"search_graph", "{\"project\":\"args-project\",\"label\":7}", "label must be a string"},
+        {"search_graph", "{\"project\":\"args-project\",\"format\":\"jsn\"}",
+         "invalid format: use one of tree, json"},
+        {"search_code", "{\"project\":\"args-project\",\"pattern\":\"a\",\"regex\":\"true\"}",
+         "regex must be true or false"},
+        {"trace_path",
+         "{\"project\":\"args-project\",\"function_name\":\"alpha\",\"mode\":\"datafow\"}",
+         "invalid mode: use one of calls, data_flow"},
+        {"trace_call_path",
+         "{\"project\":\"args-project\",\"function_name\":\"alpha\",\"depth\":\"1\"}",
+         "depth must be an integer"},
+        {"index_repository", "{\"repo_path\":\"/tmp/args-project\",\"mode\":\"fats\"}",
+         "invalid mode: use one of full, moderate, fast, cross-repo-intelligence"},
+    };
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+        char *response = cbm_mcp_handle_tool(srv, rejected[i].tool, rejected[i].args);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NOT_NULL(strstr(response, rejected[i].message));
+        ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+        free(response);
+    }
+
+    static const char *const accepted[] = {
+        "{\"project\":\"args-project\",\"label\":\"Function\",\"limit\":2.0,\"format\":\"json\"}",
+        "{\"project\":\"args-project\",\"label\":\"Function\",\"limit\":2,\"format\":\"json\","
+        "\"file_pattern\":null,\"detail\":\"\",\"not_in_the_schema\":1}",
+    };
+    for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
+        char *response = cbm_mcp_handle_tool(srv, "search_graph", accepted[i]);
+        char *inner = extract_text_content(response);
+        free(response);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NOT_NULL(strstr(inner, "alpha"));
+        ASSERT_NOT_NULL(strstr(inner, "beta"));
+        ASSERT_NULL(strstr(inner, "gamma"));
+        free(inner);
+    }
+
+    /* Older spellings the schemas do not list still reach their handlers. */
+    static const char *const legacy[][2] = {
+        {"detect_changes", "{\"project\":\"args-project\",\"scope\":\"symbols\"}"},
+        {"manage_adr", "{\"project\":\"args-project\",\"mode\":\"store\"}"},
+    };
+    for (size_t i = 0; i < sizeof(legacy) / sizeof(legacy[0]); i++) {
+        char *response = cbm_mcp_handle_tool(srv, legacy[i][0], legacy[i][1]);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NULL(strstr(response, "use one of"));
+        free(response);
+    }
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_get_code_snippet_path_input_points_to_file_outline) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     cbm_store_t *st = cbm_mcp_server_store(srv);
@@ -16063,7 +16153,7 @@ TEST(tool_get_architecture_behavior_evidence_validation) {
             char *response = cbm_mcp_handle_tool(srv, "get_architecture", args);
             ASSERT_NOT_NULL(response);
             ASSERT_TRUE(response_contains_json_fragment(response, "\"isError\":true"));
-            ASSERT_NOT_NULL(strstr(response, "include_behavior_evidence must be a boolean"));
+            ASSERT_NOT_NULL(strstr(response, "include_behavior_evidence must be true or false"));
             free(response);
         }
     }
@@ -24799,7 +24889,7 @@ TEST(tool_index_repository_doc_candidates_forwarded_only_when_explicit) {
     ASSERT_EQ(unset_moderate, -1);
     ASSERT_EQ(arg_off, 0);
     ASSERT_EQ(arg_on_fast, 1);
-    ASSERT_EQ(arg_not_bool, -1);
+    ASSERT_EQ(arg_not_bool, -3); /* rejected before the executor */
     ASSERT_EQ(setting_on, 1);
     ASSERT_EQ(arg_over_setting, 0);
     ASSERT_EQ(setting_off, 0);
@@ -36763,6 +36853,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_call_path_qn_fallback_frees_name_miss);
     RUN_TEST(tool_trace_call_path_resolves_partial_qualified_name);
     RUN_TEST(tool_trace_call_path_resolves_cpp_scoped_name);
+    RUN_TEST(tool_arguments_that_do_not_fit_the_schema_are_rejected);
     RUN_TEST(tool_get_code_snippet_path_input_points_to_file_outline);
     RUN_TEST(trace_evidence_strategy_class_vocabulary_is_closed);
     RUN_TEST(tool_trace_path_scope_layer_answer_is_language_rule);
